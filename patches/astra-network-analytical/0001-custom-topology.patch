@@ -1,0 +1,552 @@
+diff --git a/common/network-parser/NetworkParser.cpp b/common/network-parser/NetworkParser.cpp
+index 51a9fbe..5c4a4bb 100644
+--- a/common/network-parser/NetworkParser.cpp
++++ b/common/network-parser/NetworkParser.cpp
+@@ -4,8 +4,10 @@ LICENSE file in the root directory of this source tree.
+ *******************************************************************************/
+ 
+ #include "common/NetworkParser.h"
++#include <algorithm>
+ #include <cassert>
+ #include <iostream>
++#include <string>
+ 
+ using namespace NetworkAnalytical;
+ 
+@@ -63,6 +65,12 @@ std::vector<TopologyBuildingBlock> NetworkParser::get_topologies_per_dim() const
+     return topology_per_dim;
+ }
+ 
++const CustomTopologySpec& NetworkParser::get_custom_topology() const noexcept {
++    assert(topology_per_dim.size() == 1 && topology_per_dim[0] == TopologyBuildingBlock::Custom);
++
++    return custom_topology;
++}
++
+ void NetworkParser::parse_network_config_yml(const YAML::Node& network_config) noexcept {
+     // parse topology_per_dim
+     const auto topology_names = parse_vector<std::string>(network_config["topology"]);
+@@ -74,6 +82,19 @@ void NetworkParser::parse_network_config_yml(const YAML::Node& network_config) n
+     // set dims_count
+     dims_count = static_cast<int>(topology_per_dim.size());
+ 
++    // a Custom topology is described link by link instead of per dimension
++    const auto is_custom = std::find(topology_per_dim.begin(), topology_per_dim.end(), TopologyBuildingBlock::Custom) !=
++                           topology_per_dim.end();
++    if (is_custom) {
++        if (dims_count != 1) {
++            std::cerr << "[Error] (network/analytical) a Custom topology cannot be combined with other dimensions"
++                      << std::endl;
++            std::exit(-1);
++        }
++        parse_custom_topology(network_config);
++        return;
++    }
++
+     // parse vector values
+     npus_count_per_dim = parse_vector<int>(network_config["npus_count"]);
+     bandwidth_per_dim = parse_vector<Bandwidth>(network_config["bandwidth"]);
+@@ -98,6 +119,10 @@ TopologyBuildingBlock NetworkParser::parse_topology_name(const std::string& topo
+         return TopologyBuildingBlock::Switch;
+     }
+ 
++    if (topology_name == "Custom") {
++        return TopologyBuildingBlock::Custom;
++    }
++
+     // shouldn't reach here
+     std::cerr << "[Error] (network/analytical) " << "Topology name " << topology_name << " not supported" << std::endl;
+     std::exit(-1);
+@@ -150,3 +175,116 @@ void NetworkParser::check_validity() const noexcept {
+         }
+     }
+ }
++
++void NetworkParser::parse_custom_topology(const YAML::Node& network_config) noexcept {
++    // Same file format as upstream ASTRA-sim's Custom topology:
++    //   npus_count: [ N ]
++    //   num_devices: [ D ]
++    //   bandwidth: { src: { dest: GB/s (10^9 B/s) } }
++    //   latency:   { src: { dest: ns } }
++    //   routes:    { src: { dest: [ src, ..., dest ] } }  (optional)
++    const auto npus_counts = parse_vector<int>(network_config["npus_count"]);
++    const auto devices_counts = parse_vector<int>(network_config["num_devices"]);
++    if (npus_counts.size() != 1 || devices_counts.size() != 1) {
++        std::cerr << "[Error] (network/analytical) Custom topology needs one npus_count and one num_devices"
++                  << std::endl;
++        std::exit(-1);
++    }
++    custom_topology.npus_count = npus_counts[0];
++    custom_topology.devices_count = devices_counts[0];
++    npus_count_per_dim = {custom_topology.npus_count};
++
++    const auto bandwidths = network_config["bandwidth"];
++    const auto latencies = network_config["latency"];
++    if (!bandwidths.IsMap() || !latencies.IsMap()) {
++        std::cerr << "[Error] (network/analytical) Custom topology needs bandwidth and latency maps" << std::endl;
++        std::exit(-1);
++    }
++    for (const auto& src_entry : bandwidths) {
++        const auto src = parse_scalar<DeviceId>(src_entry.first, "bandwidth source");
++        for (const auto& dest_entry : src_entry.second) {
++            const auto dest = parse_scalar<DeviceId>(dest_entry.first, "bandwidth destination");
++            const auto bandwidth = parse_scalar<Bandwidth>(dest_entry.second, "bandwidth");
++            const auto latency_node = latencies[src][dest];
++            if (!latency_node.IsDefined()) {
++                std::cerr << "[Error] (network/analytical) link " << src << "->" << dest << " has no latency"
++                          << std::endl;
++                std::exit(-1);
++            }
++            const auto latency = parse_scalar<Latency>(latency_node, "latency");
++            custom_topology.links[{src, dest}] = CustomLinkSpec{bandwidth, latency};
++        }
++    }
++    for (const auto& src_entry : latencies) {
++        const auto src = parse_scalar<DeviceId>(src_entry.first, "latency source");
++        for (const auto& dest_entry : src_entry.second) {
++            const auto dest = parse_scalar<DeviceId>(dest_entry.first, "latency destination");
++            if (custom_topology.links.find({src, dest}) == custom_topology.links.end()) {
++                std::cerr << "[Error] (network/analytical) link " << src << "->" << dest << " has no bandwidth"
++                          << std::endl;
++                std::exit(-1);
++            }
++        }
++    }
++
++    const auto routes = network_config["routes"];
++    if (routes.IsDefined()) {
++        for (const auto& src_entry : routes) {
++            const auto src = parse_scalar<DeviceId>(src_entry.first, "route source");
++            for (const auto& dest_entry : src_entry.second) {
++                const auto dest = parse_scalar<DeviceId>(dest_entry.first, "route destination");
++                custom_topology.routes[{src, dest}] = parse_vector<DeviceId>(dest_entry.second);
++            }
++        }
++    }
++
++    check_custom_topology_validity();
++}
++
++void NetworkParser::check_custom_topology_validity() const noexcept {
++    const auto& spec = custom_topology;
++    const auto fail = [](const std::string& message) {
++        std::cerr << "[Error] (network/analytical) Custom topology: " << message << std::endl;
++        std::exit(-1);
++    };
++    const auto valid_device = [&spec](const DeviceId id) { return 0 <= id && id < spec.devices_count; };
++
++    if (spec.npus_count <= 1) {
++        fail("npus_count should be larger than 1");
++    }
++    if (spec.devices_count < spec.npus_count) {
++        fail("num_devices should be at least npus_count");
++    }
++    if (spec.links.empty()) {
++        fail("no links given");
++    }
++    for (const auto& [endpoints, link] : spec.links) {
++        const auto [src, dest] = endpoints;
++        const auto name = std::to_string(src) + "->" + std::to_string(dest);
++        if (!valid_device(src) || !valid_device(dest)) {
++            fail("link " + name + " connects a device outside [0, num_devices)");
++        }
++        if (src == dest) {
++            fail("link " + name + " is a self-loop");
++        }
++        if (link.bandwidth <= 0) {
++            fail("link " + name + " should have positive bandwidth");
++        }
++        if (link.latency < 0) {
++            fail("link " + name + " should have non-negative latency");
++        }
++    }
++    for (const auto& [endpoints, hops] : spec.routes) {
++        const auto [src, dest] = endpoints;
++        const auto name = std::to_string(src) + "->" + std::to_string(dest);
++        if (hops.size() < 2 || hops.front() != src || hops.back() != dest) {
++            fail("route " + name + " should list devices from src to dest inclusive");
++        }
++        for (size_t i = 0; i + 1 < hops.size(); i++) {
++            if (spec.links.find({hops[i], hops[i + 1]}) == spec.links.end()) {
++                fail("route " + name + " uses missing link " + std::to_string(hops[i]) + "->" +
++                     std::to_string(hops[i + 1]));
++            }
++        }
++    }
++}
+diff --git a/congestion_aware/basic-topology/CustomTopology.cpp b/congestion_aware/basic-topology/CustomTopology.cpp
+new file mode 100644
+index 0000000..338b85c
+--- /dev/null
++++ b/congestion_aware/basic-topology/CustomTopology.cpp
+@@ -0,0 +1,67 @@
++/******************************************************************************
++This source code is licensed under the MIT license found in the
++LICENSE file in the root directory of this source tree.
++*******************************************************************************/
++
++#include "congestion_aware/CustomTopology.h"
++#include <algorithm>
++#include <cassert>
++#include <cstdlib>
++#include <iostream>
++
++using namespace NetworkAnalyticalCongestionAware;
++
++namespace {
++
++/// The spec gives GB/s as 10^9 B/s; Link expects GB/s as 2^30 B/s.
++Bandwidth to_link_bandwidth(const Bandwidth bw_1e9_Bps) noexcept {
++    return bw_1e9_Bps * 1'000'000'000 / (1 << 30);
++}
++
++}  // namespace
++
++CustomTopology::CustomTopology(const CustomTopologySpec& spec) noexcept : Topology() {
++    assert(spec.npus_count > 0);
++    assert(spec.devices_count >= spec.npus_count);
++    assert(!spec.links.empty());
++
++    npus_count = spec.npus_count;
++    devices_count = spec.devices_count;
++    dims_count = 1;
++    npus_count_per_dim.push_back(npus_count);
++
++    instantiate_devices();
++
++    auto min_bandwidth = spec.links.begin()->second.bandwidth;
++    for (const auto& [endpoints, link] : spec.links) {
++        connect(endpoints.first, endpoints.second, to_link_bandwidth(link.bandwidth), link.latency,
++                /*bidirectional=*/false);
++        routes[endpoints] = Route{devices[endpoints.first], devices[endpoints.second]};
++        min_bandwidth = std::min(min_bandwidth, link.bandwidth);
++    }
++
++    // Only ASTRA-sim's per-dimension collective scheduler reads this; a custom topology has no
++    // dimensions, so report its slowest link.
++    bandwidth_per_dim.push_back(to_link_bandwidth(min_bandwidth));
++
++    for (const auto& [endpoints, hops] : spec.routes) {
++        auto route = Route();
++        for (const auto hop : hops) {
++            route.push_back(devices[hop]);
++        }
++        routes[endpoints] = std::move(route);
++    }
++}
++
++Route CustomTopology::route(const DeviceId src, const DeviceId dest) const noexcept {
++    assert(0 <= src && src < devices_count);
++    assert(0 <= dest && dest < devices_count);
++
++    const auto it = routes.find({src, dest});
++    if (it == routes.end()) {
++        std::cerr << "[Error] (network/analytical/congestion_aware) no route from " << src << " to " << dest
++                  << ": they are not directly connected and the network file gives no route" << std::endl;
++        std::exit(-1);
++    }
++    return it->second;
++}
+diff --git a/congestion_aware/topology/Helper.cpp b/congestion_aware/topology/Helper.cpp
+index cf719a3..c835bf0 100644
+--- a/congestion_aware/topology/Helper.cpp
++++ b/congestion_aware/topology/Helper.cpp
+@@ -4,6 +4,7 @@ LICENSE file in the root directory of this source tree.
+ *******************************************************************************/
+ 
+ #include "congestion_aware/Helper.h"
++#include "congestion_aware/CustomTopology.h"
+ #include "congestion_aware/FullyConnected.h"
+ #include "congestion_aware/Ring.h"
+ #include "congestion_aware/Switch.h"
+@@ -15,6 +16,12 @@ using namespace NetworkAnalyticalCongestionAware;
+ 
+ std::shared_ptr<Topology> NetworkAnalyticalCongestionAware::construct_topology(
+     const NetworkParser& network_parser) noexcept {
++    // a Custom topology carries its own per-link description
++    const auto topologies = network_parser.get_topologies_per_dim();
++    if (topologies.size() == 1 && topologies[0] == TopologyBuildingBlock::Custom) {
++        return std::make_shared<CustomTopology>(network_parser.get_custom_topology());
++    }
++
+     // get network_parser info
+     const auto dims_count = network_parser.get_dims_count();
+     const auto topologies_per_dim = network_parser.get_topologies_per_dim();
+diff --git a/congestion_unaware/topology/Helper.cpp b/congestion_unaware/topology/Helper.cpp
+index f0e932e..d223d08 100644
+--- a/congestion_unaware/topology/Helper.cpp
++++ b/congestion_unaware/topology/Helper.cpp
+@@ -9,6 +9,7 @@ LICENSE file in the root directory of this source tree.
+ #include "congestion_unaware/MultiDimTopology.h"
+ #include "congestion_unaware/Ring.h"
+ #include "congestion_unaware/Switch.h"
++#include <algorithm>
+ #include <cstdlib>
+ #include <iostream>
+ 
+@@ -17,6 +18,13 @@ using namespace NetworkAnalyticalCongestionUnaware;
+ 
+ std::shared_ptr<Topology> NetworkAnalyticalCongestionUnaware::construct_topology(
+     const NetworkParser& network_parser) noexcept {
++    const auto topologies = network_parser.get_topologies_per_dim();
++    if (std::find(topologies.begin(), topologies.end(), TopologyBuildingBlock::Custom) != topologies.end()) {
++        std::cerr << "[Error] (network/analytical/congestion_unaware) Custom topology is supported by the "
++                  << "congestion_aware backend only" << std::endl;
++        std::exit(-1);
++    }
++
+     // get network_parser info
+     const auto dims_count = network_parser.get_dims_count();
+     const auto topologies_per_dim = network_parser.get_topologies_per_dim();
+diff --git a/include/astra-network-analytical/common/CustomTopologySpec.h b/include/astra-network-analytical/common/CustomTopologySpec.h
+new file mode 100644
+index 0000000..cab74c7
+--- /dev/null
++++ b/include/astra-network-analytical/common/CustomTopologySpec.h
+@@ -0,0 +1,43 @@
++/******************************************************************************
++This source code is licensed under the MIT license found in the
++LICENSE file in the root directory of this source tree.
++*******************************************************************************/
++
++#pragma once
++
++#include "common/Type.h"
++#include <map>
++#include <utility>
++#include <vector>
++
++namespace NetworkAnalytical {
++
++/**
++ * A unidirectional link of a custom topology.
++ */
++struct CustomLinkSpec {
++    /// bandwidth in GB/s (10^9 B/s)
++    Bandwidth bandwidth;
++
++    /// latency in ns
++    Latency latency;
++};
++
++/**
++ * An arbitrary directed graph of devices, as parsed from a `topology: [ Custom ]` network file.
++ *
++ * Devices [0, npus_count) are NPUs; devices [npus_count, devices_count) are switches.
++ */
++struct CustomTopologySpec {
++    int npus_count = 0;
++
++    int devices_count = 0;
++
++    /// links keyed by (src, dest)
++    std::map<std::pair<DeviceId, DeviceId>, CustomLinkSpec> links;
++
++    /// explicit routes keyed by (src, dest), each listing devices from src to dest inclusive
++    std::map<std::pair<DeviceId, DeviceId>, std::vector<DeviceId>> routes;
++};
++
++}  // namespace NetworkAnalytical
+diff --git a/include/astra-network-analytical/common/NetworkParser.h b/include/astra-network-analytical/common/NetworkParser.h
+index d0e2163..5c93f49 100644
+--- a/include/astra-network-analytical/common/NetworkParser.h
++++ b/include/astra-network-analytical/common/NetworkParser.h
+@@ -5,8 +5,10 @@ LICENSE file in the root directory of this source tree.
+ 
+ #pragma once
+ 
++#include "common/CustomTopologySpec.h"
+ #include "common/Type.h"
+ #include <iostream>
++#include <string>
+ #include <yaml-cpp/yaml.h>
+ 
+ namespace NetworkAnalytical {
+@@ -60,6 +62,13 @@ class NetworkParser {
+      */
+     [[nodiscard]] std::vector<TopologyBuildingBlock> get_topologies_per_dim() const noexcept;
+ 
++    /**
++     * Get the description of a `topology: [ Custom ]` network.
++     *
++     * @return custom topology description
++     */
++    [[nodiscard]] const CustomTopologySpec& get_custom_topology() const noexcept;
++
+   private:
+     /// number of network dimensions
+     int dims_count;
+@@ -76,6 +85,9 @@ class NetworkParser {
+     /// topology building block per each dimension
+     std::vector<TopologyBuildingBlock> topology_per_dim;
+ 
++    /// description of a custom topology, set only when topology is [ Custom ]
++    CustomTopologySpec custom_topology;
++
+     /**
+      * Parse topology name (in string) into TopologyBuildingBlock enum
+      *
+@@ -98,6 +110,19 @@ class NetworkParser {
+      */
+     void check_validity() const noexcept;
+ 
++    void parse_custom_topology(const YAML::Node& network_config) noexcept;
++
++    void check_custom_topology_validity() const noexcept;
++
++    template <typename T> T parse_scalar(const YAML::Node& node, const std::string& key) const noexcept {
++        try {
++            return node.as<T>();
++        } catch (const YAML::Exception& e) {
++            std::cerr << "[Error] (network/analytical) cannot parse " << key << ": " << e.what() << std::endl;
++            std::exit(-1);
++        }
++    }
++
+     /**
+      * Given a yaml node whose type is list of type T,
+      * Read the value from the node and create a std::vector<T>.
+diff --git a/include/astra-network-analytical/common/Type.h b/include/astra-network-analytical/common/Type.h
+index b18e70a..bb7c365 100644
+--- a/include/astra-network-analytical/common/Type.h
++++ b/include/astra-network-analytical/common/Type.h
+@@ -31,6 +31,6 @@ using Latency = double;
+ using EventTime = uint64_t;
+ 
+ /// Basic multi-dimensional topology building blocks
+-enum class TopologyBuildingBlock { Undefined, Ring, FullyConnected, Switch };
++enum class TopologyBuildingBlock { Undefined, Ring, FullyConnected, Switch, Custom };
+ 
+ }  // namespace NetworkAnalytical
+diff --git a/include/astra-network-analytical/congestion_aware/CustomTopology.h b/include/astra-network-analytical/congestion_aware/CustomTopology.h
+new file mode 100644
+index 0000000..8af436e
+--- /dev/null
++++ b/include/astra-network-analytical/congestion_aware/CustomTopology.h
+@@ -0,0 +1,43 @@
++/******************************************************************************
++This source code is licensed under the MIT license found in the
++LICENSE file in the root directory of this source tree.
++*******************************************************************************/
++
++#pragma once
++
++#include "common/CustomTopologySpec.h"
++#include "congestion_aware/Topology.h"
++#include <map>
++#include <utility>
++
++using namespace NetworkAnalytical;
++
++namespace NetworkAnalyticalCongestionAware {
++
++/**
++ * Implements an arbitrary directed topology given link by link.
++ *
++ * Every link has its own bandwidth and latency. A message between two devices follows
++ * the explicit route given for that pair; without one, it may only travel between
++ * directly connected devices.
++ */
++class CustomTopology final : public Topology {
++  public:
++    /**
++     * Constructor.
++     *
++     * @param spec validated custom topology description
++     */
++    explicit CustomTopology(const CustomTopologySpec& spec) noexcept;
++
++    /**
++     * Implementation of route function in Topology.
++     */
++    [[nodiscard]] Route route(DeviceId src, DeviceId dest) const noexcept override;
++
++  private:
++    /// routes keyed by (src, dest)
++    std::map<std::pair<DeviceId, DeviceId>, Route> routes;
++};
++
++}  // namespace NetworkAnalyticalCongestionAware
+diff --git a/input/Custom.yml b/input/Custom.yml
+new file mode 100644
+index 0000000..a081ca8
+--- /dev/null
++++ b/input/Custom.yml
+@@ -0,0 +1,28 @@
++# Network Configuration
++
++# Custom topology: an arbitrary directed graph, given link by link.
++#
++#   0 <--(1 GB/s)--> 1 <--(2 GB/s)--> 2
++#
++# Devices [0, npus_count) are NPUs; devices [npus_count, num_devices) are switches.
++topology: [ Custom ]
++npus_count: [ 3 ]
++num_devices: [ 3 ]
++
++# bandwidth[src][dest] of each unidirectional link, in GB/s (10^9 B/s)
++bandwidth:
++  0: { 1: 1.0 }
++  1: { 0: 1.0, 2: 2.0 }
++  2: { 1: 2.0 }
++
++# latency[src][dest] of each unidirectional link, in ns
++latency:
++  0: { 1: 1000.0 }
++  1: { 0: 1000.0, 2: 1000.0 }
++  2: { 1: 1000.0 }
++
++# routes[src][dest]: devices traversed from src to dest, inclusive (optional).
++# Directly connected devices need no entry.
++routes:
++  0: { 2: [ 0, 1, 2 ] }
++  2: { 0: [ 2, 1, 0 ] }
+diff --git a/test/test_congestion_aware.cpp b/test/test_congestion_aware.cpp
+index dd0f122..96d68f9 100644
+--- a/test/test_congestion_aware.cpp
++++ b/test/test_congestion_aware.cpp
+@@ -132,3 +132,44 @@ TEST_F(TestNetworkAnalyticalCongestionAware, AllGatherOnRing) {
+     const auto simulation_time = event_queue->get_current_time();
+     EXPECT_EQ(simulation_time, 704'116);
+ }
++
++TEST_F(TestNetworkAnalyticalCongestionAware, CustomMultiHopHeterogeneousRoute) {
++    /// setup
++    const auto network_parser = NetworkParser("../../input/Custom.yml");
++    const auto topology = construct_topology(network_parser);
++    EXPECT_EQ(topology->get_npus_count(), 3);
++
++    /// 0 -> 1 -> 2 over an explicit route, store-and-forward on each hop
++    auto chunk = std::make_unique<Chunk>(chunk_size, topology->route(0, 2), callback, nullptr);
++    topology->send(std::move(chunk));
++
++    /// Run simulation
++    while (!event_queue->finished()) {
++        event_queue->proceed();
++    }
++
++    /// test: (1000 ns + 1 MiB / 1 GB/s) + (1000 ns + 1 MiB / 2 GB/s)
++    const auto simulation_time = event_queue->get_current_time();
++    EXPECT_EQ(simulation_time, 1'049'576 + 525'288);
++}
++
++TEST_F(TestNetworkAnalyticalCongestionAware, CustomLinkSerializesConcurrentChunks) {
++    /// setup
++    const auto network_parser = NetworkParser("../../input/Custom.yml");
++    const auto topology = construct_topology(network_parser);
++
++    /// two chunks over the same direct link 0 -> 1
++    for (int i = 0; i < 2; i++) {
++        auto chunk = std::make_unique<Chunk>(chunk_size, topology->route(0, 1), callback, nullptr);
++        topology->send(std::move(chunk));
++    }
++
++    /// Run simulation
++    while (!event_queue->finished()) {
++        event_queue->proceed();
++    }
++
++    /// test: the second chunk waits for the first to serialize
++    const auto simulation_time = event_queue->get_current_time();
++    EXPECT_EQ(simulation_time, 1'048'576 + 1'049'576);
++}
