@@ -1,0 +1,26 @@
+diff --git a/astra-sim/system/astraccl/custom_collectives/CustomAlgorithm.cc b/astra-sim/system/astraccl/custom_collectives/CustomAlgorithm.cc
+index e6351fb..abeeaed 100644
+--- a/astra-sim/system/astraccl/custom_collectives/CustomAlgorithm.cc
++++ b/astra-sim/system/astraccl/custom_collectives/CustomAlgorithm.cc
+@@ -4,6 +4,8 @@ LICENSE file in the root directory of this source tree.
+ *******************************************************************************/
+ 
+ #include <stdlib.h>
++#include <algorithm>
++#include <vector>
+ #include <unistd.h>
+ 
+ #include "astra-sim/common/Logging.hh"
+@@ -97,7 +99,11 @@ void CustomAlgorithm::issue(shared_ptr<Chakra::FeederV3::ETFeederNode> node) {
+ 
+ void CustomAlgorithm::issue_dep_free_nodes() {
+     auto& dependancy_resolver = et_feeder->getDependancyResolver();
+-    const auto free_nodes = dependancy_resolver.get_dependancy_free_nodes();
++    // Issue in ascending node id so that operations becoming ready together enter the
++    // network in the order the algorithm lists them, not in hash-set order.
++    const auto& free_set = dependancy_resolver.get_dependancy_free_nodes();
++    auto free_nodes = std::vector<uint64_t>(free_set.begin(), free_set.end());
++    std::sort(free_nodes.begin(), free_nodes.end());
+     for (const auto& node_id : free_nodes) {
+         shared_ptr<Chakra::FeederV3::ETFeederNode> node =
+             et_feeder->lookupNode(node_id);
