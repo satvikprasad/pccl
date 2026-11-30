@@ -23,7 +23,7 @@ def speedup_bars(
     x = range(len(labels))
     width = 0.38
     gap = 0.02  # surface gap between adjacent bars
-    ours_bars = ax.bar([i - width / 2 - gap / 2 for i in x], ours, width, color=REPRODUCTION, label="This reproduction")
+    ours_bars = ax.bar([i - width / 2 - gap / 2 for i in x], ours, width, color=REPRODUCTION, label="satvikprasad/pccl")
     ax.bar([i + width / 2 + gap / 2 for i in x], paper, width, color=PAPER, label="Paper (read from figure)")
     ax.bar_label(ours_bars, fmt="%.2f", padding=2, fontsize=8, color=TEXT)
 

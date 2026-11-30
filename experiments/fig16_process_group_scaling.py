@@ -53,7 +53,7 @@ def main() -> None:
     print(f"mean speedup {mean:.2f}x (paper: 2.68x)")
     speedup_bars(
         results / "fig16.png",
-        "Fig. 16 — PCCL over Direct, row process groups on a k×k Mesh",
+        "Fig. 16: PCCL over Direct, row process groups on a k×k Mesh",
         "Mesh size (#process groups)",
         [f"{r['mesh']}\n({r['groups']})" for r in rows],
         [r["speedup"] for r in rows],

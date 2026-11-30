@@ -51,7 +51,7 @@ def main() -> None:
         writer.writerows(rows)
     speedup_bars(
         results / "fig19.png",
-        "Fig. 19 — PCCL over Direct, 8-NPU row groups on an 8×8 Mesh",
+        "Fig. 19: PCCL over Direct, 8-NPU row groups on an 8×8 Mesh",
         "#Process groups",
         [str(r["groups"]) for r in rows],
         [r["speedup"] for r in rows],
