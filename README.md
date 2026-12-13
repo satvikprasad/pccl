@@ -4,6 +4,10 @@ An independent reimplementation of PCCL, a collective-communication algorithm sy
 
 > This project is not affiliated with the paper's authors. Results may differ from those reported in the paper; deviations are documented below.
 
+![PCCL bandwidth over Direct for row process groups on k × k meshes, compared with the paper](docs/figures/fig16_chunks4.png)
+
+The figure reproduces Fig. 16 of the paper with four chunks per pair; [METHODOLOGY.md](METHODOLOGY.md) covers the remaining figures.
+
 ## Status
 
 Work in progress.
